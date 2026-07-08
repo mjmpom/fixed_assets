@@ -71,6 +71,20 @@ table.app-table {
 .app-table tbody tr:hover {
   background: #fafaf9;
 }
+/* Clickable sort headers */
+.app-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.app-table th.sortable:hover {
+  color: #7F0019;
+}
+.app-table th.sortable .sort-icon {
+  font-size: 0.7em;
+  color: #a8a29e;
+  margin-left: 2px;
+}
 .app-table td.num, .app-table th.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
