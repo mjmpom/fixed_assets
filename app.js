@@ -132,7 +132,9 @@ function disposalAccDepAt(d, originalCost, rate, py, pm = 1) {
   const monthsAtDisposal = Math.max(0, (dy - py) * 12 + dm - (pm - 1));
   const monthly = roundRM(originalCost * rate) / 12.0;
   const share = dispCost / originalCost;
-  return roundRM(Math.min(monthly * share * monthsAtDisposal, dispCost));
+  // Round the accrual, never the cap — a fully depreciated tranche carries
+  // out exactly its cost, cents included.
+  return Math.min(roundRM(monthly * share * monthsAtDisposal), dispCost);
 }
 function parentFullDispYM(parentDisposals, originalCost) {
   if (!parentDisposals?.length || !originalCost || originalCost <= 0) return [null, null];
@@ -205,16 +207,19 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
   // Cap accumulated dep at (cost − residual) so NBV bottoms at RESIDUAL_VALUE
   // for in-service additions. When the parent is fully disposed in the period,
   // the disposal column carries the dep out cleanly to NBV = 0.
+  // Round the accrual, never the cap: balances stay whole-RM while
+  // depreciating, but once the cap binds the balance keeps its exact cents so
+  // NBV lands on exactly RM1.00 — the cents sit in B/F, the charge goes to 0.
   const accDepCap = Math.max(addCost - RESIDUAL_VALUE, 0);
-  const accDepFullBF = roundRM(Math.min(monthlyChargeFull * monthsDepBF, accDepCap));
-  const accDepFullAtPeriod = Math.min(monthlyChargeFull * monthsDepPeriodEnd, accDepCap);
+  const accDepFullBF = Math.min(roundRM(monthlyChargeFull * monthsDepBF), accDepCap);
+  const accDepFullAtPeriod = Math.min(roundRM(monthlyChargeFull * monthsDepPeriodEnd), accDepCap);
 
   let accDepBf, accDepDisposal, currentCharge, accDepCf;
   if (parentDisposedPast) {
     accDepBf = accDepDisposal = currentCharge = accDepCf = 0;
   } else if (parentDisposedInPeriod) {
     accDepBf = accDepFullBF;
-    currentCharge = roundRM(Math.max(accDepFullAtPeriod - accDepBf, 0));
+    currentCharge = Math.max(accDepFullAtPeriod - accDepBf, 0);
     accDepDisposal = accDepBf + currentCharge;
     accDepCf = 0;
   } else {
@@ -222,7 +227,7 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
     accDepDisposal = 0;
     currentCharge = Math.max(accDepFullAtPeriod - accDepBf, 0);
     const residual = costCf > 0 ? RESIDUAL_VALUE : 0;
-    currentCharge = roundRM(Math.min(currentCharge, Math.max(costCf - accDepBf - residual, 0)));
+    currentCharge = Math.min(currentCharge, Math.max(costCf - accDepBf - residual, 0));
     accDepCf = accDepBf + currentCharge;
   }
 
@@ -1558,10 +1563,13 @@ document.addEventListener('alpine:init', () => {
         // past disposals already carried their acc dep out with them.
         // Capped at (cost B/F − residual) so NBV bottoms at RESIDUAL_VALUE.
         const heldShareBF = originalCost > 0 ? (originalCost - pastDisposedCost) / originalCost : 0;
-        const accDepBf = roundRM(Math.min(
-          monthlyChargeFull * heldShareBF * monthsDepBF,
+        // Round the accrual, never the cap: whole-RM while depreciating, but
+        // a fully depreciated asset's balance keeps its exact cents so NBV
+        // sits on exactly RM1.00 (the cents live in B/F, charge is 0).
+        const accDepBf = Math.min(
+          roundRM(monthlyChargeFull * heldShareBF * monthsDepBF),
           Math.max(costBf - RESIDUAL_VALUE, 0)
-        ));
+        );
 
         // Acc dep carried out with this period's disposals: accrued from
         // purchase to each disposal month, never more than the disposed cost.
@@ -1587,7 +1595,8 @@ document.addEventListener('alpine:init', () => {
         currentCharge += Math.max(
           monthlyChargeFull * heldShareEnd * (monthsDepPeriodEnd - monthsDepBF), 0);
         const residual = costCf > 0 ? RESIDUAL_VALUE : 0;
-        currentCharge = roundRM(Math.min(currentCharge, Math.max(costCf - (accDepBf - accDepDisposal) - residual, 0)));
+        // Final charge keeps its cents when the cap binds → C/F = cost − RM1.
+        currentCharge = Math.min(roundRM(currentCharge), Math.max(costCf - (accDepBf - accDepDisposal) - residual, 0));
         const accDepCf = accDepBf - accDepDisposal + currentCharge;
 
         const nbvCurrent = costCf - accDepCf;
