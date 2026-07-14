@@ -21,6 +21,19 @@ const yearFromISO = (s) => {
 const formatMoney = (n) =>
   `RM ${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+// Depreciation posts in whole ringgit: 50 sen and above rounds up to the next
+// ringgit. Round to cents first so float noise (e.g. 1234.4999999998 for an
+// exact RM1,234.50 charge) can't tip a .50 value the wrong way.
+const roundRM = (n) => Math.round(Math.round((Number(n) || 0) * 100) / 100);
+
+// ISO date → dd.mm.yyyy for report cells; null when not a full date.
+const formatDMY = (iso) => {
+  const p = String(iso || '').split('-');
+  return p.length >= 3
+    ? `${p[2].slice(0, 2).padStart(2, '0')}.${p[1].padStart(2, '0')}.${p[0]}`
+    : null;
+};
+
 // Supabase/PostgREST caps every response at 1000 rows, so a single select()
 // silently truncates larger registers. Page through with .range() until a
 // short batch signals the end. buildQuery must return a fresh query each call.
@@ -48,6 +61,47 @@ function resolvePY(a) {
   }
   return null;
 }
+function resolvePM(a, py) {
+  // Depreciation runs from the month of purchase (inclusive). The month only
+  // counts when the date's year matches the resolved purchase year
+  // (purchase_year wins over the date in resolvePY, so a mismatched date's
+  // month would shift charges into the wrong year). Year-only rows — and
+  // bulk-imported rows, which get a synthetic YYYY-01-01 date — keep
+  // depreciating from January, exactly as before.
+  if (a.purchase_date && py !== null) {
+    const parts = String(a.purchase_date).split('-');
+    if (parts.length >= 2 && parseInt(parts[0], 10) === py) {
+      const m = parseInt(parts[1], 10);
+      if (!isNaN(m) && m >= 1 && m <= 12) return m;
+    }
+  }
+  return 1;
+}
+// F column of exported reports carries dd.mm.yyyy; older exports carry a bare
+// year, and hand-edited sheets may carry a real Excel date cell, which
+// sheet_to_json({raw: true, cellDates: false}) delivers as a serial number.
+function parsePurchaseDateCell(v) {
+  if (v === null || v === undefined || v === '') return { year: null, date: null };
+  if (v instanceof Date && !isNaN(v)) {
+    const iso = `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+    return { year: v.getFullYear(), date: iso };
+  }
+  const s = String(v).trim();
+  let m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);      // dd.mm.yyyy
+  if (m) return { year: +m[3], date: `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` };
+  m = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);           // yyyy-mm-dd
+  if (m) return { year: +m[1], date: `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` };
+  const n = Number(s);
+  if (!isNaN(n)) {
+    if (n >= 1000 && n <= 9999) return { year: Math.trunc(n), date: null };  // bare year
+    if (n > 20000 && n < 60000) {                                 // Excel serial (1954–2064)
+      const d = new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000);
+      const iso = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      return { year: d.getUTCFullYear(), date: iso };
+    }
+  }
+  return { year: null, date: null };
+}
 function dispMonth(d) {
   if (d.disposal_date) {
     const parts = String(d.disposal_date).split('-');
@@ -70,15 +124,15 @@ function dispYear(d) {
   }
   return null;
 }
-function disposalAccDepAt(d, originalCost, rate, py) {
+function disposalAccDepAt(d, originalCost, rate, py, pm = 1) {
   if (!originalCost || !py) return 0.0;
   const dispCost = Number(d.total_disposal_cost || 0);
   const dy = dispYear(d) ?? py;
   const dm = dispMonth(d);
-  const monthsAtDisposal = Math.max(0, (dy - py) * 12 + dm);
-  const monthly = (originalCost * rate) / 12.0;
+  const monthsAtDisposal = Math.max(0, (dy - py) * 12 + dm - (pm - 1));
+  const monthly = roundRM(originalCost * rate) / 12.0;
   const share = dispCost / originalCost;
-  return Math.min(monthly * share * monthsAtDisposal, dispCost);
+  return roundRM(Math.min(monthly * share * monthsAtDisposal, dispCost));
 }
 function parentFullDispYM(parentDisposals, originalCost) {
   if (!parentDisposals?.length || !originalCost || originalCost <= 0) return [null, null];
@@ -101,35 +155,49 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
 
   const py = resolvePY(add);
   if (py === null || py > year) return null;
+  const pm = resolvePM(add, py);
+  // Not yet acquired as at the report month → not in this report.
+  if (py === year && pm > month) return null;
 
-  const additionInYear = py === year;
-  const parentDisposedPast = parentDispY !== null && parentDispY < year;
+  // The report is a monthly movement schedule: B/F is the position at the
+  // start of the generated month, movements cover that single month.
+  const additionInMonth = py === year && pm === month;
+  const parentDisposedPast = parentDispY !== null && (
+    parentDispY < year ||
+    (parentDispY === year && parentDispM !== null && parentDispM < month)
+  );
   const parentDisposedInPeriod = (
     parentDispY !== null && parentDispY === year &&
-    parentDispM !== null && parentDispM <= month
+    parentDispM !== null && parentDispM === month
   );
 
   let costBf, costAddition, costDisposal, costCf;
   if (parentDisposedPast) {
     costBf = costAddition = costDisposal = costCf = 0;
   } else if (parentDisposedInPeriod) {
-    costBf = additionInYear ? 0 : addCost;
-    costAddition = additionInYear ? addCost : 0;
+    costBf = additionInMonth ? 0 : addCost;
+    costAddition = additionInMonth ? addCost : 0;
     costDisposal = addCost;
     costCf = 0;
   } else {
-    costBf = additionInYear ? 0 : addCost;
-    costAddition = additionInYear ? addCost : 0;
+    costBf = additionInMonth ? 0 : addCost;
+    costAddition = additionInMonth ? addCost : 0;
     costDisposal = 0;
     costCf = addCost;
   }
 
-  const monthlyChargeFull = (addCost * rate) / 12.0;
-  let monthsDepBF = py >= year ? 0 : (year - py) * 12;
-  let monthsDepPeriodEnd = py <= year ? (year - py) * 12 + month : 0;
+  // Annual charge posts in whole RM; acc dep accumulates that rounded figure
+  // (years × rounded annual), not a rounding of the exact total.
+  // Charges run from the month of purchase (inclusive); B/F covers purchase
+  // month through the end of the month before the generated one.
+  const monthlyChargeFull = roundRM(addCost * rate) / 12.0;
+  const prevY = month > 1 ? year : year - 1;
+  const prevM = month > 1 ? month - 1 : 12;
+  let monthsDepBF = Math.max(0, (prevY - py) * 12 + prevM - (pm - 1));
+  let monthsDepPeriodEnd = py <= year ? Math.max(0, (year - py) * 12 + month - (pm - 1)) : 0;
 
   if (parentDispY !== null) {
-    const maxMonthsAtDisposal = Math.max(0, (parentDispY - py) * 12 + (parentDispM ?? 12));
+    const maxMonthsAtDisposal = Math.max(0, (parentDispY - py) * 12 + (parentDispM ?? 12) - (pm - 1));
     monthsDepBF = Math.min(monthsDepBF, maxMonthsAtDisposal);
     monthsDepPeriodEnd = Math.min(monthsDepPeriodEnd, maxMonthsAtDisposal);
   }
@@ -138,7 +206,7 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
   // for in-service additions. When the parent is fully disposed in the period,
   // the disposal column carries the dep out cleanly to NBV = 0.
   const accDepCap = Math.max(addCost - RESIDUAL_VALUE, 0);
-  const accDepFullBF = Math.min(monthlyChargeFull * monthsDepBF, accDepCap);
+  const accDepFullBF = roundRM(Math.min(monthlyChargeFull * monthsDepBF, accDepCap));
   const accDepFullAtPeriod = Math.min(monthlyChargeFull * monthsDepPeriodEnd, accDepCap);
 
   let accDepBf, accDepDisposal, currentCharge, accDepCf;
@@ -146,7 +214,7 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
     accDepBf = accDepDisposal = currentCharge = accDepCf = 0;
   } else if (parentDisposedInPeriod) {
     accDepBf = accDepFullBF;
-    currentCharge = Math.max(accDepFullAtPeriod - accDepBf, 0);
+    currentCharge = roundRM(Math.max(accDepFullAtPeriod - accDepBf, 0));
     accDepDisposal = accDepBf + currentCharge;
     accDepCf = 0;
   } else {
@@ -154,12 +222,12 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
     accDepDisposal = 0;
     currentCharge = Math.max(accDepFullAtPeriod - accDepBf, 0);
     const residual = costCf > 0 ? RESIDUAL_VALUE : 0;
-    currentCharge = Math.min(currentCharge, Math.max(costCf - accDepBf - residual, 0));
+    currentCharge = roundRM(Math.min(currentCharge, Math.max(costCf - accDepBf - residual, 0)));
     accDepCf = accDepBf + currentCharge;
   }
 
   const nbvCurrent = costCf - accDepCf;
-  const nbvPrior = ((additionInYear || parentDisposedPast) ? 0 : addCost) - accDepBf;
+  const nbvPrior = ((additionInMonth || parentDisposedPast) ? 0 : addCost) - accDepBf;
 
   const desc = add.description || 'Addition';
   return {
@@ -171,6 +239,7 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
     unit: add.quantity || 0,
     depreciation_rate: rate,
     year_of_purchase: py,
+    purchase_date: add.purchase_date || null,
     cost_bf: costBf,
     cost_addition: costAddition,
     cost_disposal: costDisposal,
@@ -182,9 +251,8 @@ function buildAdditionRow(add, parentA, year, month, parentDispY, parentDispM) {
     acc_dep_transfer_in: 0,
     acc_dep_transfer_inout: 0,
     current_charge: currentCharge,
-    // Average per-month charge for the reporting period.
-    // Long-depreciated assets have current_charge = 0 → monthly_charge = 0.
-    monthly_charge: month > 0 ? currentCharge / month : 0,
+    // The period is a single month, so the monthly charge IS the charge.
+    monthly_charge: currentCharge,
     acc_dep_cf: accDepCf,
     nbv_current: nbvCurrent,
     nbv_prior: nbvPrior,
@@ -209,6 +277,11 @@ const FIELD_TO_COL = {
 const LAST_COL = 22; // V (REMARKS)
 
 const MONEY_FMT = '#,##0.00;-#,##0.00;-';
+// Disposal columns show in accounting brackets: (5,000.00); zero stays "-".
+// Values are stored positive, so the bracket lives in the positive section.
+const MONEY_FMT_BRACKET = '(#,##0.00);(#,##0.00);-';
+const BRACKET_FIELDS = new Set(['cost_disposal', 'acc_dep_disposal']);
+const moneyFmtFor = (field) => BRACKET_FIELDS.has(field) ? MONEY_FMT_BRACKET : MONEY_FMT;
 const RATE_FMT  = '0.0%';
 
 async function buildPeriodWorkbook(rows, year, month) {
@@ -218,8 +291,13 @@ async function buildPeriodWorkbook(rows, year, month) {
 
   const lastDay = new Date(year, month, 0).getDate();
   const periodStr = `${String(lastDay).padStart(2, '0')}.${String(month).padStart(2, '0')}.${year}`;
-  const bfStr = `01.01.${year}`;
-  const priorStr = `31.12.${year - 1}`;
+  // Monthly movement schedule: B/F is the start of the generated month and
+  // the prior NBV column is the end of the month before it.
+  const bfStr = `01.${String(month).padStart(2, '0')}.${year}`;
+  const prevY = month > 1 ? year : year - 1;
+  const prevM = month > 1 ? month - 1 : 12;
+  const prevLastDay = new Date(prevY, prevM, 0).getDate();
+  const priorStr = `${String(prevLastDay).padStart(2, '0')}.${String(prevM).padStart(2, '0')}.${prevY}`;
 
   const thin = { style: 'thin', color: { argb: 'FF000000' } };
   const borderFull = { top: thin, bottom: thin, left: thin, right: thin };
@@ -245,7 +323,7 @@ async function buildPeriodWorkbook(rows, year, month) {
   // Header rows (5 = top, 6 = sub)
   const headersTop = [
     ['A5', 'DESCRIPTIONS'], ['B5', 'REFERENCE'], ['C5', 'UNIT'], ['D5', 'LOCATION'],
-    ['E5', 'DEPRECIATION RATE'], ['F5', 'YEAR OF PURCHASE'],
+    ['E5', 'DEPRECIATION RATE'], ['F5', 'DATE OF PURCHASE'],
     ['G5', 'COST'], ['M5', 'ACCUMULATED DEPRECIATION'], ['T5', 'NET BOOK VALUE'],
     ['V5', 'REMARKS'],
   ];
@@ -254,7 +332,7 @@ async function buildPeriodWorkbook(rows, year, month) {
     ['H6', 'ADDITION'], ['I6', 'DISPOSAL'],
     ['J6', 'TRANSFER IN'], ['K6', 'TRANSFER IN/(OUT)'],
     ['L6', `C/F AS AT\n${periodStr}\nRM`],
-    ['M6', `B/F AS AT\n${bfStr}\nRM`],
+    ['M6', 'BALANCE B/F\nRM'],
     ['N6', 'DISPOSAL'], ['O6', 'TRANSFER IN'], ['P6', 'TRANSFER IN/(OUT)'],
     ['Q6', 'CURRENT CHARGE'], ['R6', 'MONTHLY CHARGE'],
     ['S6', `C/F AS AT\n${periodStr}\nRM`],
@@ -312,11 +390,12 @@ async function buildPeriodWorkbook(rows, year, month) {
     const rateCell = ws.getCell(rowIdx, 5);
     rateCell.value = r.depreciation_rate;
     rateCell.numFmt = RATE_FMT;
-    ws.getCell(rowIdx, 6).value = r.year_of_purchase;
+    // F: full date when the row has one; year-only rows fall back to the year
+    ws.getCell(rowIdx, 6).value = formatDMY(r.purchase_date) ?? r.year_of_purchase;
     for (const [f, col] of Object.entries(FIELD_TO_COL)) {
       const cell = ws.getCell(rowIdx, col);
       cell.value = Math.round(r[f] * 100) / 100;
-      cell.numFmt = MONEY_FMT;
+      cell.numFmt = moneyFmtFor(f);
       if (indent) cell.font = { italic: true };
     }
     // Remarks (V)
@@ -336,7 +415,7 @@ async function buildPeriodWorkbook(rows, year, month) {
       const cell = ws.getCell(rowIdx, col);
       cell.value = Math.round(totals[f] * 100) / 100;
       cell.font = font;
-      cell.numFmt = MONEY_FMT;
+      cell.numFmt = moneyFmtFor(f);
     }
     applyBorder(rowIdx);
   }
@@ -349,7 +428,7 @@ async function buildPeriodWorkbook(rows, year, month) {
       const cell = ws.getCell(rowIdx, col);
       cell.value = Math.round(totals[f] * 100) / 100;
       cell.font = italicFont;
-      cell.numFmt = MONEY_FMT;
+      cell.numFmt = moneyFmtFor(f);
     }
     applyBorder(rowIdx);  // vertical borders for all columns
     // Layer top + bottom borders on the numeric range (F onwards) without
@@ -428,7 +507,7 @@ async function buildPeriodWorkbook(rows, year, month) {
   ws.views = [{ state: 'frozen', xSplit: 1, ySplit: 7 }];
 
   // Column widths
-  const widths = { A: 50, B: 12, C: 6, D: 22, E: 10, F: 8,
+  const widths = { A: 50, B: 12, C: 6, D: 22, E: 10, F: 12,
                    G: 14, H: 12, I: 12, J: 12, K: 14, L: 14,
                    M: 14, N: 12, O: 12, P: 14, Q: 14, R: 14, S: 14,
                    T: 14, U: 14, V: 36 };
@@ -1413,20 +1492,29 @@ document.addEventListener('alpine:init', () => {
         if (a.parent_asset_id) (addByAsset[a.parent_asset_id] ||= []).push(a);
       }
 
+      // Monthly movement schedule: "past" = before the generated month
+      // (those balances live inside B/F), "in period" = the month itself.
       const isPast = (d) => {
         const dy = dispYear(d);
-        return dy !== null && dy < year;
+        if (dy === null) return false;
+        return dy < year || (dy === year && dispMonth(d) < month);
       };
       const isInPeriod = (d) => {
         const dy = dispYear(d);
         if (dy === null || dy !== year) return false;
-        return dispMonth(d) <= month;
+        return dispMonth(d) === month;
       };
+
+      const prevY = month > 1 ? year : year - 1;
+      const prevM = month > 1 ? month - 1 : 12;
 
       const rows = [];
       for (const a of assets) {
         const py = resolvePY(a);
         if (py === null || py > year) continue;
+        const pm = resolvePM(a, py);
+        // Not yet acquired as at the report month → not in this report.
+        if (py === year && pm > month) continue;
 
         const rate = Number(a.depreciation_rate || 0) / 100.0;
         const currentCost = Number(a.purchase_cost || 0);
@@ -1441,7 +1529,8 @@ document.addEventListener('alpine:init', () => {
         const periodDisposedCost = periodDisposals.reduce((s, d) => s + Number(d.total_disposal_cost || 0), 0);
 
         let costBf, costAddition;
-        if (py === year) {
+        if (py === year && pm === month) {
+          // Bought in the generated month → shows as this month's addition.
           costBf = 0;
           costAddition = originalCost;
         } else {
@@ -1451,9 +1540,14 @@ document.addEventListener('alpine:init', () => {
         const costDisposal = periodDisposedCost;
         const costCf = costBf + costAddition - costDisposal;
 
-        const monthlyChargeFull = (originalCost * rate) / 12.0;
-        const monthsDepBF = py >= year ? 0 : (year - py) * 12;
-        const monthsDepPeriodEnd = py <= year ? (year - py) * 12 + month : 0;
+        // Annual charge posts in whole RM; acc dep accumulates that rounded
+        // figure (years × rounded annual), not a rounding of the exact total.
+        // Charges run from the month of purchase (inclusive); B/F covers
+        // purchase month through the end of the month before the generated
+        // one, so the movement columns describe the single generated month.
+        const monthlyChargeFull = roundRM(originalCost * rate) / 12.0;
+        const monthsDepBF = Math.max(0, (prevY - py) * 12 + prevM - (pm - 1));
+        const monthsDepPeriodEnd = py <= year ? Math.max(0, (year - py) * 12 + month - (pm - 1)) : 0;
 
         // Partial disposals: each disposed tranche stops accruing at its own
         // disposal month; the still-held share keeps depreciating. Undated
@@ -1464,15 +1558,15 @@ document.addEventListener('alpine:init', () => {
         // past disposals already carried their acc dep out with them.
         // Capped at (cost B/F − residual) so NBV bottoms at RESIDUAL_VALUE.
         const heldShareBF = originalCost > 0 ? (originalCost - pastDisposedCost) / originalCost : 0;
-        const accDepBf = Math.min(
+        const accDepBf = roundRM(Math.min(
           monthlyChargeFull * heldShareBF * monthsDepBF,
           Math.max(costBf - RESIDUAL_VALUE, 0)
-        );
+        ));
 
         // Acc dep carried out with this period's disposals: accrued from
         // purchase to each disposal month, never more than the disposed cost.
         const accDepDisposal = periodDisposals.reduce(
-          (s, d) => s + disposalAccDepAt(d, originalCost, rate, py), 0);
+          (s, d) => s + disposalAccDepAt(d, originalCost, rate, py, pm), 0);
 
         // Charge for the period: in-period tranches accrue Jan → their
         // disposal month (each capped at its own cost, so already-fully-
@@ -1483,7 +1577,7 @@ document.addEventListener('alpine:init', () => {
           const dCost = Number(d.total_disposal_cost || 0);
           if (dCost <= 0) continue;
           const share = dCost / originalCost;
-          const monthsAtDisposal = Math.max(0, (dispYear(d) - py) * 12 + dispMonth(d));
+          const monthsAtDisposal = Math.max(0, (dispYear(d) - py) * 12 + dispMonth(d) - (pm - 1));
           const atDisposal = Math.min(monthlyChargeFull * share * monthsAtDisposal, dCost);
           const atBf = Math.min(monthlyChargeFull * share * monthsDepBF, dCost);
           currentCharge += Math.max(atDisposal - atBf, 0);
@@ -1493,7 +1587,7 @@ document.addEventListener('alpine:init', () => {
         currentCharge += Math.max(
           monthlyChargeFull * heldShareEnd * (monthsDepPeriodEnd - monthsDepBF), 0);
         const residual = costCf > 0 ? RESIDUAL_VALUE : 0;
-        currentCharge = Math.min(currentCharge, Math.max(costCf - (accDepBf - accDepDisposal) - residual, 0));
+        currentCharge = roundRM(Math.min(currentCharge, Math.max(costCf - (accDepBf - accDepDisposal) - residual, 0)));
         const accDepCf = accDepBf - accDepDisposal + currentCharge;
 
         const nbvCurrent = costCf - accDepCf;
@@ -1508,6 +1602,7 @@ document.addEventListener('alpine:init', () => {
           unit: a.quantity || 0,
           depreciation_rate: rate,
           year_of_purchase: py,
+          purchase_date: a.purchase_date || null,
           cost_bf: costBf,
           cost_addition: costAddition,
           cost_disposal: costDisposal,
@@ -1519,9 +1614,8 @@ document.addEventListener('alpine:init', () => {
           acc_dep_transfer_in: 0,
           acc_dep_transfer_inout: 0,
           current_charge: currentCharge,
-          // Average per-month charge for the reporting period.
-          // Long-depreciated assets have current_charge = 0 → monthly_charge = 0.
-          monthly_charge: month > 0 ? currentCharge / month : 0,
+          // The period is a single month, so the monthly charge IS the charge.
+          monthly_charge: currentCharge,
           acc_dep_cf: accDepCf,
           nbv_current: nbvCurrent,
           nbv_prior: nbvPrior,
@@ -1787,6 +1881,8 @@ document.addEventListener('alpine:init', () => {
         const num = (v) => (typeof v === 'number' && !isNaN(v)) ? v : (v === '' || v === null || v === undefined ? null : Number(v) || null);
         const str = (v) => (v === null || v === undefined) ? null : String(v).trim() || null;
 
+        // F carries "dd.mm.yyyy" in current exports, a bare year in older ones
+        const purchase = parsePurchaseDateCell(row[5]);
         const item = {
           rowNum: r + 1,
           isAddition,
@@ -1797,7 +1893,8 @@ document.addEventListener('alpine:init', () => {
           location_detail: str(row[3]),
           quantity: num(row[2]),
           depreciation_rate: (() => { const d = num(row[4]); return d === null ? null : d * 100; })(),
-          purchase_year: num(row[5]),
+          purchase_year: purchase.year,
+          purchase_date: purchase.date,
           purchase_cost: num(row[11]) ?? num(row[6]),   // prefer cost C/F, else cost B/F
           cost_disposal: num(row[8]) || 0,
         };
@@ -1876,7 +1973,10 @@ document.addEventListener('alpine:init', () => {
           if (p.purchase_cost !== null) payload.purchase_cost = p.purchase_cost;
           if (p.quantity && p.purchase_cost !== null) payload.unit_cost = p.purchase_cost / p.quantity;
           if (p.depreciation_rate !== null) payload.depreciation_rate = p.depreciation_rate;
-          if (p.purchase_year !== null) {
+          if (p.purchase_date) {
+            payload.purchase_date = p.purchase_date;
+            payload.purchase_year = p.purchase_year ?? parseInt(p.purchase_date, 10);
+          } else if (p.purchase_year !== null) {
             payload.purchase_year = parseInt(p.purchase_year, 10);
             payload.purchase_date = `${parseInt(p.purchase_year, 10)}-01-01`;
           } else {
@@ -1928,7 +2028,10 @@ document.addEventListener('alpine:init', () => {
             if (a.purchase_cost !== null) payload.addition_cost = a.purchase_cost;
             if (a.quantity && a.purchase_cost !== null) payload.unit_cost = a.purchase_cost / a.quantity;
             if (a.depreciation_rate !== null) payload.depreciation_rate = a.depreciation_rate;
-            if (a.purchase_year !== null) {
+            if (a.purchase_date) {
+              payload.purchase_date = a.purchase_date;
+              payload.purchase_year = a.purchase_year ?? parseInt(a.purchase_date, 10);
+            } else if (a.purchase_year !== null) {
               payload.purchase_year = parseInt(a.purchase_year, 10);
               payload.purchase_date = `${parseInt(a.purchase_year, 10)}-01-01`;
             } else {
